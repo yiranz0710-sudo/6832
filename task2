@@ -1,0 +1,101 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from task1_value_iteration import build_mdp, run_value_iteration
+
+
+def evaluate_deterministic_policy(mdp, policy):
+    """Exact policy evaluation: solve (I - gamma * P_pi) v_pi = r_pi."""
+    m = mdp["m"]
+    gamma = mdp["gamma"]
+    idx = np.arange(m)
+    r_pi = mdp["R"][idx, policy]
+    P_pi = mdp["P"][idx, policy, :]
+    A = np.eye(m) - gamma * P_pi
+    return np.linalg.solve(A, r_pi)
+
+
+def run_policy_iteration(mdp, tie_tol=1e-12, max_rounds=100):
+    """Exact Policy Iteration retaining the current action on ties."""
+    m = mdp["m"]
+    gamma = mdp["gamma"]
+    feasible = mdp["feasible"]
+    R = mdp["R"]
+    P = mdp["P"]
+
+    # Initial feasible deterministic policy: a^(0) (budget 20 <= L = 40) at every grid state
+    policy = np.zeros(m, dtype=int)
+    policy_history = [policy.copy()]
+    value_history = []
+
+    for _ in range(max_rounds):
+        v_pi = evaluate_deterministic_policy(mdp, policy)
+        value_history.append(v_pi.copy())
+
+        q_pi = np.where(feasible, R + gamma * np.einsum("xay,y->xa", P, v_pi), -np.inf)
+        best_q = np.max(q_pi, axis=1)
+        curr_q = q_pi[np.arange(m), policy]
+
+        # Greedy improvement: keep current portfolio in a tie
+        new_policy = policy.copy()
+        for xi in range(m):
+            if best_q[xi] - curr_q[xi] > tie_tol:
+                new_policy[xi] = int(np.argmax(q_pi[xi]))
+
+        if np.array_equal(new_policy, policy):
+            break
+
+        policy = new_policy
+        policy_history.append(policy.copy())
+
+    return policy, value_history[-1], policy_history, value_history
+
+
+if __name__ == "__main__":
+    mdp = build_mdp()
+    v_vi, pi_vi, _ = run_value_iteration(mdp, eta=1e-10)
+    pi_star, v_star, pi_hist, v_hist = run_policy_iteration(mdp, tie_tol=1e-12)
+
+    x0_idx = mdp["x0_idx"]
+    v_x0_rounds = [v[x0_idx] for v in v_hist]
+
+    print("=== Task 2: Policy Iteration Results ===")
+    print(f"Initial policy pi_0(x) : a^(0) for all x in G")
+    print(f"Policy rounds to stop  : {len(pi_hist)} (rounds j = 0..{len(pi_hist) - 1})")
+    print(f"Converged v*(x0={mdp['x0']:.0f})   : {v_star[x0_idx]:.10f}")
+    print(f"Max |v_PI - v_VI| on G : {np.max(np.abs(v_star - v_vi)):.3e}")
+
+    # Check any differing portfolio choices due to ties
+    diff_states = np.where(pi_star != pi_vi)[0]
+    if len(diff_states) == 0:
+        print("Policy match vs Task 1 : Identical greedy action at all 40 grid states.")
+    else:
+        print(f"Tie differences at states: {mdp['grid'][diff_states].tolist()}")
+
+    # Table 1 printout: selected rounds and wealth levels
+    selected_wealths = [40.0, 50.0, 55.0, 65.0, 75.0]
+    wealth_indices = [int(np.where(mdp["grid"] == w)[0][0]) for w in selected_wealths]
+    n_rounds = len(pi_hist)
+    selected_rounds = sorted(list({0, min(1, n_rounds - 1), min(2, n_rounds - 1), n_rounds - 1}))
+
+    print("\n=== Table 1: Portfolios at Selected Policy Rounds and Wealth Levels ===")
+    header = "Round j | " + " | ".join([f"x={w:.0f}" for w in selected_wealths]) + f" | v_pi_j(x0={mdp['x0']:.0f})"
+    print(header)
+    print("-" * len(header))
+    for j in selected_rounds:
+        acts = " | ".join([f"a^({pi_hist[j][wi]})" for wi in wealth_indices])
+        print(f"{j:7d} | {acts} | {v_hist[j][x0_idx]:.8f}")
+
+    # Plot Figure 2
+    plt.figure(figsize=(6.4, 3.8))
+    rounds = np.arange(len(v_x0_rounds))
+    plt.plot(rounds, v_x0_rounds, marker="o", color="#1f4e78", linewidth=1.8, markersize=6)
+    for j, val in enumerate(v_x0_rounds):
+        plt.annotate(f"{val:.4f}", (j, val), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8)
+    plt.xticks(rounds)
+    plt.xlabel("Policy iteration round $j$")
+    plt.ylabel(f"$v_{{\\pi_j}}(x_0)$ at $x_0 = {mdp['x0']:.0f}$")
+    plt.title("Task 2: Exact Policy Iteration Value $v_{\\pi_j}(x_0)$ Across Rounds")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig("fig2_policy_iteration.png", dpi=300)
+    print("\nSaved fig2_policy_iteration.png")
