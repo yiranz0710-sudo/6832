@@ -1,0 +1,224 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from task1_value_iteration import build_mdp
+from task2_policy_iteration import run_policy_iteration, evaluate_deterministic_policy
+
+
+def evaluate_eps_greedy_policy(mdp, greedy_actions, eps):
+    """Exact policy evaluation for an epsilon-greedy policy under the known market law."""
+    m = mdp["m"]
+    gamma = mdp["gamma"]
+    feasible = mdp["feasible"]
+    n_actions = mdp["n_actions"]
+
+    r_pi = np.zeros(m, dtype=float)
+    P_pi = np.zeros((m, m), dtype=float)
+
+    for xi in range(m):
+        feas_acts = np.where(feasible[xi])[0]
+        k = len(feas_acts)
+        probs = np.full(k, eps / k, dtype=float)
+        g_pos = int(np.where(feas_acts == greedy_actions[xi])[0][0])
+        probs[g_pos] += 1.0 - eps
+
+        r_pi[xi] = np.dot(probs, mdp["R"][xi, feas_acts])
+        P_pi[xi, :] = probs @ mdp["P"][xi, feas_acts, :]
+
+    return np.linalg.solve(np.eye(m) - gamma * P_pi, r_pi)
+
+
+def sample_step(mdp, xi, ai, rng):
+    """Simulate one weekly transition from state index xi under action index ai."""
+    x = mdp["grid"][xi]
+    u = rng.random(len(mdp["p"]))
+    z = np.where(u < mdp["p"], mdp["r_plus"], mdp["r_minus"])
+    y = x + np.dot(mdp["portfolios"][ai], z)
+    reward = 1.0 - np.exp(-mdp["alpha"] * y)
+
+    if y < mdp["L"]:
+        return -1, reward  # Low
+    if y >= mdp["H"]:
+        return -2, reward  # High
+    next_xi = int(np.searchsorted(mdp["grid"], y, side="right") - 1)
+    return next_xi, reward
+
+
+def train_first_visit_mc(mdp, mode, eps=0.0, n_episodes=30000, checkpoints=None, seed=42):
+    """
+    First-visit Monte Carlo control:
+      - mode == 'es'         : Exploring Starts (Sutton & Barto §5.3)
+      - mode == 'eps_greedy' : On-policy epsilon-greedy control (Sutton & Barto §5.4)
+    """
+    rng = np.random.default_rng(seed)
+    m = mdp["m"]
+    n_actions = mdp["n_actions"]
+    gamma = mdp["gamma"]
+    feasible = mdp["feasible"]
+    x0_idx = mdp["x0_idx"]
+
+    q_hat = np.zeros((m, n_actions), dtype=float)
+    counts = np.zeros((m, n_actions), dtype=int)
+
+    # Fixed tie rule: lowest-index feasible action; at q_hat = 0, g_0(x) = a^(0)
+    greedy_policy = np.zeros(m, dtype=int)
+    feas_list = [np.where(feasible[xi])[0] for xi in range(m)]
+    all_feasible_pairs = [(xi, int(ai)) for xi in range(m) for ai in feas_list[xi]]
+
+    checkpoint_set = set(checkpoints or [])
+    eval_gaps = {}
+    x0_greedy_at_ckpt = {}
+
+    # Benchmark v*(x0) from exact Policy Iteration
+    _, v_star, _, _ = run_policy_iteration(mdp)
+    v_star_x0 = v_star[x0_idx]
+
+    for ep in range(1, n_episodes + 1):
+        # Generate episode to exit
+        states = []
+        actions = []
+        rewards = []
+
+        if mode == "es":
+            xi, ai = all_feasible_pairs[int(rng.integers(len(all_feasible_pairs)))]
+            while True:
+                states.append(xi)
+                actions.append(ai)
+                next_xi, r = sample_step(mdp, xi, ai, rng)
+                rewards.append(r)
+                if next_xi < 0:
+                    break
+                xi = next_xi
+                ai = int(greedy_policy[xi])
+        elif mode == "eps_greedy":
+            xi = x0_idx
+            while True:
+                feas_acts = feas_list[xi]
+                if rng.random() < eps:
+                    ai = int(rng.choice(feas_acts))
+                else:
+                    ai = int(greedy_policy[xi])
+                states.append(xi)
+                actions.append(ai)
+                next_xi, r = sample_step(mdp, xi, ai, rng)
+                rewards.append(r)
+                if next_xi < 0:
+                    break
+                xi = next_xi
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+
+        # Backward discounted returns G_t
+        T = len(rewards)
+        returns = np.zeros(T, dtype=float)
+        g_running = 0.0
+        for t in range(T - 1, -1, -1):
+            g_running = rewards[t] + gamma * g_running
+            returns[t] = g_running
+
+        # First-visit sample-mean updates
+        visited_pairs = set()
+        visited_states = set()
+        for t in range(T):
+            pair = (states[t], actions[t])
+            if pair not in visited_pairs:
+                visited_pairs.add(pair)
+                xi, ai = pair
+                counts[xi, ai] += 1
+                q_hat[xi, ai] += (returns[t] - q_hat[xi, ai]) / counts[xi, ai]
+            visited_states.add(states[t])
+
+        # Policy improvement at visited states only (fixed lowest-index tie-breaking)
+        for xi in visited_states:
+            feas_acts = feas_list[xi]
+            best_pos = int(np.argmax(q_hat[xi, feas_acts]))
+            greedy_policy[xi] = int(feas_acts[best_pos])
+
+        if ep in checkpoint_set:
+            if mode == "es":
+                v_pi = evaluate_deterministic_policy(mdp, greedy_policy)
+            else:
+                v_pi = evaluate_eps_greedy_policy(mdp, greedy_policy, eps)
+            eval_gaps[ep] = v_star_x0 - v_pi[x0_idx]
+            x0_greedy_at_ckpt[ep] = int(greedy_policy[x0_idx])
+
+    return greedy_policy, q_hat, eval_gaps, x0_greedy_at_ckpt
+
+
+def test_policy_fresh_episodes(mdp, greedy_policy, eps=0.0, n_test=20000, seed=123):
+    """Evaluate a trained policy from x0 on fresh simulated episodes."""
+    rng = np.random.default_rng(seed)
+    x0_idx = mdp["x0_idx"]
+    feas_list = [np.where(mdp["feasible"][xi])[0] for xi in range(mdp["m"])]
+
+    low_exits = 0
+    high_exits = 0
+    lengths = np.zeros(n_test, dtype=int)
+
+    for ep in range(n_test):
+        xi = x0_idx
+        weeks = 0
+        while True:
+            weeks += 1
+            if eps > 0.0 and rng.random() < eps:
+                ai = int(rng.choice(feas_list[xi]))
+            else:
+                ai = int(greedy_policy[xi])
+            next_xi, _ = sample_step(mdp, xi, ai, rng)
+            if next_xi < 0:
+                if next_xi == -1:
+                    low_exits += 1
+                else:
+                    high_exits += 1
+                lengths[ep] = weeks
+                break
+            xi = next_xi
+
+    return {
+        "low_frac": low_exits / n_test,
+        "high_frac": high_exits / n_test,
+        "mean_weeks": float(np.mean(lengths)),
+        "se_weeks": float(np.std(lengths, ddof=1) / np.sqrt(n_test)),
+    }
+
+
+if __name__ == "__main__":
+    mdp = build_mdp()
+    n_episodes = 30000
+    checkpoints = [100, 250, 500, 1000, 2000, 4000, 7000, 10000, 15000, 20000, 25000, 30000]
+    eps1, eps2 = 0.05, 0.25
+
+    pi_es, _, gaps_es, g_es = train_first_visit_mc(mdp, mode="es", n_episodes=n_episodes, checkpoints=checkpoints, seed=42)
+    pi_e1, _, gaps_e1, g_e1 = train_first_visit_mc(mdp, mode="eps_greedy", eps=eps1, n_episodes=n_episodes, checkpoints=checkpoints, seed=43)
+    pi_e2, _, gaps_e2, g_e2 = train_first_visit_mc(mdp, mode="eps_greedy", eps=eps2, n_episodes=n_episodes, checkpoints=checkpoints, seed=44)
+
+    first_c, last_c = checkpoints[0], checkpoints[-1]
+    print("=== Task 3: First-Visit MC Control Checkpoints ===")
+    print(f"Exploring Starts   : g_{first_c}(x0)=a^({g_es[first_c]}), g_{last_c}(x0)=a^({g_es[last_c]}), final gap={gaps_es[last_c]:.6f}")
+    print(f"eps-greedy (0.05)  : g_{first_c}(x0)=a^({g_e1[first_c]}), g_{last_c}(x0)=a^({g_e1[last_c]}), final gap={gaps_e1[last_c]:.6f}")
+    print(f"eps-greedy (0.25)  : g_{first_c}(x0)=a^({g_e2[first_c]}), g_{last_c}(x0)=a^({g_e2[last_c]}), final gap={gaps_e2[last_c]:.6f}")
+
+    # Plot Figure 3
+    plt.figure(figsize=(6.6, 4.0))
+    plt.plot(checkpoints, [gaps_es[c] for c in checkpoints], marker="o", linewidth=1.8, label="Exploring Starts (greedy eval)")
+    plt.plot(checkpoints, [gaps_e1[c] for c in checkpoints], marker="s", linewidth=1.8, label=f"On-policy $\\epsilon$-greedy ($\\epsilon = {eps1}$)")
+    plt.plot(checkpoints, [gaps_e2[c] for c in checkpoints], marker="^", linewidth=1.8, label=f"On-policy $\\epsilon$-greedy ($\\epsilon = {eps2}$)")
+    plt.axhline(0.0, color="black", linestyle=":", linewidth=1.0)
+    plt.xlabel("Training episodes $n$")
+    plt.ylabel("$v^*(x_0) - v_{\\pi_n}(x_0)$")
+    plt.title("Task 3: Value Optimality Gap $v^*(x_0) - v_{\\pi_n}(x_0)$ vs. Training Episodes")
+    plt.grid(True, alpha=0.3)
+    plt.legend(frameon=True)
+    plt.tight_layout()
+    plt.savefig("fig3_mc_control.png", dpi=300)
+    print("Saved fig3_mc_control.png")
+
+    # Table 2: Fresh episode tests from x0
+    n_test = 20000
+    res_es = test_policy_fresh_episodes(mdp, pi_es, eps=0.0, n_test=n_test, seed=101)
+    res_e1 = test_policy_fresh_episodes(mdp, pi_e1, eps=eps1, n_test=n_test, seed=102)
+
+    print(f"\n=== Table 2: Fresh Episode Evaluation from x0={mdp['x0']:.0f} (N_test = {n_test}) ===")
+    print(f"{'Policy':<28} | {'Lower Exit (Low)':>16} | {'Upper Exit (High)':>17} | {'Mean Weeks to Exit':>20}")
+    print("-" * 89)
+    print(f"{'Final Exploring Starts':<28} | {res_es['low_frac']:16.4f} | {res_es['high_frac']:17.4f} | {res_es['mean_weeks']:13.2f} +/- {res_es['se_weeks']:.2f}")
+    print(f"{'Final eps-greedy (0.05)':<28} | {res_e1['low_frac']:16.4f} | {res_e1['high_frac']:17.4f} | {res_e1['mean_weeks']:13.2f} +/- {res_e1['se_weeks']:.2f}")
