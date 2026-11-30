@@ -1,0 +1,144 @@
+import itertools
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+def build_mdp():
+    """Construct the exact 10-stock binomial market, wealth grid, portfolio menu, and transition law."""
+    # Market parameters: d = 10 stocks, r_i^+ > 0, r_i^- in (-1, 0), pairwise distinct p_i in (0, 1)
+    p = np.array([0.58, 0.56, 0.55, 0.54, 0.53, 0.52, 0.51, 0.49, 0.47, 0.45], dtype=float)
+    r_plus = np.array([0.018, 0.024, 0.030, 0.035, 0.042, 0.050, 0.058, 0.070, 0.085, 0.095], dtype=float)
+    r_minus = np.array([-0.022, -0.027, -0.032, -0.036, -0.042, -0.048, -0.054, -0.062, -0.070, -0.072], dtype=float)
+
+    assert len(p) >= 10
+    assert len(np.unique(p)) == len(p), "Probabilities p_i must be pairwise distinct."
+    assert np.all(r_plus > 0) and np.all((r_minus > -1) & (r_minus < 0))
+
+    L, x0, H = 40.0, 55.0, 80.0
+    grid = np.arange(L, H, 1.0)  # Whole-dollar grid {40, 41, ..., 79}, m = 40
+    m = len(grid)
+    x0_idx = int(np.where(grid == x0)[0][0])
+    alpha = 0.035
+    gamma = 0.95
+
+    # Finite portfolio menu D (8 portfolios in R_+^10 \ {0})
+    portfolios = np.array([
+        [5, 5, 5, 5, 0, 0, 0, 0, 0, 0],        # a^(0): b = 20 (Ultra-Safe Defensive)
+        [7, 7, 7, 7, 7, 0, 0, 0, 0, 0],        # a^(1): b = 35 (Conservative Income)
+        [0, 5, 5, 5, 5, 5, 5, 5, 5, 5],        # a^(2): b = 45 (Balanced Core)
+        [5, 5, 5, 5, 5, 5, 5, 5, 5, 5],        # a^(3): b = 50 (Equal-Weight Market)
+        [0, 0, 0, 0, 5, 10, 10, 10, 10, 10],   # a^(4): b = 55 (Growth Tilt)
+        [0, 0, 0, 0, 0, 0, 5, 15, 15, 20],     # a^(5): b = 55 (Aggressive Tech-Heavy)
+        [0, 0, 5, 5, 10, 10, 10, 10, 10, 5],   # a^(6): b = 65 (High-Wealth Balanced)
+        [0, 0, 0, 0, 0, 12, 15, 15, 15, 15],   # a^(7): b = 72 (High-Wealth Growth)
+    ], dtype=float)
+    n_actions = len(portfolios)
+    budgets = portfolios.sum(axis=1)
+    assert np.min(budgets) <= L, "At least one portfolio must satisfy b(a) <= L."
+
+    # Feasibility mask: feasible[x_idx, a_idx] is True iff b(a) <= grid[x_idx]
+    feasible = budgets[None, :] <= grid[:, None]
+
+    # Exact 2^d = 1024 weekly return outcomes
+    bits = np.array(list(itertools.product([0, 1], repeat=len(p))), dtype=int)
+    z_outcomes = np.where(bits == 1, r_plus[None, :], r_minus[None, :])
+    probs = np.prod(np.where(bits == 1, p[None, :], 1.0 - p[None, :]), axis=1)
+    assert np.isclose(probs.sum(), 1.0)
+
+    # Precompute expected immediate reward R[x_idx, a_idx] and transition probabilities P[x_idx, a_idx, x'_idx]
+    R = np.full((m, n_actions), -np.inf, dtype=float)
+    P = np.zeros((m, n_actions, m), dtype=float)
+
+    for xi, x in enumerate(grid):
+        for ai in range(n_actions):
+            if not feasible[xi, ai]:
+                continue
+            y = x + z_outcomes @ portfolios[ai]
+            rewards = 1.0 - np.exp(-alpha * y)
+            R[xi, ai] = np.dot(probs, rewards)
+
+            in_grid = (y >= L) & (y < H)
+            if np.any(in_grid):
+                # Projection Phi_G(y) = max{g in G : g <= y}
+                next_idx = np.searchsorted(grid, y[in_grid], side="right") - 1
+                np.add.at(P[xi, ai], next_idx, probs[in_grid])
+
+    return {
+        "p": p,
+        "r_plus": r_plus,
+        "r_minus": r_minus,
+        "L": L,
+        "x0": x0,
+        "H": H,
+        "grid": grid,
+        "m": m,
+        "x0_idx": x0_idx,
+        "alpha": alpha,
+        "gamma": gamma,
+        "portfolios": portfolios,
+        "budgets": budgets,
+        "n_actions": n_actions,
+        "feasible": feasible,
+        "R": R,
+        "P": P,
+    }
+
+
+def run_value_iteration(mdp, eta=1e-10, max_sweeps=10000):
+    """Run synchronous Value Iteration starting from v_0 = 0 until max_x |v_{k+1}(x) - v_k(x)| <= eta."""
+    m = mdp["m"]
+    gamma = mdp["gamma"]
+    feasible = mdp["feasible"]
+    R = mdp["R"]
+    P = mdp["P"]
+    x0_idx = mdp["x0_idx"]
+
+    v = np.zeros(m, dtype=float)
+    v_x0_history = [v[x0_idx]]
+
+    for sweep in range(1, max_sweeps + 1):
+        # Q(x, a) = R(x, a) + gamma * sum_{x'} P(x, a, x') v(x')
+        q_vals = R + gamma * np.einsum("xay,y->xa", P, v)
+        q_vals = np.where(feasible, q_vals, -np.inf)
+        v_next = np.max(q_vals, axis=1)
+
+        diff = np.max(np.abs(v_next - v))
+        v = v_next
+        v_x0_history.append(v[x0_idx])
+
+        if diff <= eta:
+            break
+
+    # Extract greedy policy at convergence (lowest-index tie-breaking)
+    q_final = np.where(feasible, R + gamma * np.einsum("xay,y->xa", P, v), -np.inf)
+    greedy_policy = np.argmax(q_final, axis=1)
+    return v, greedy_policy, np.array(v_x0_history)
+
+
+if __name__ == "__main__":
+    mdp = build_mdp()
+    eta = 1e-10
+    v_vi, pi_vi, v_x0_hist = run_value_iteration(mdp, eta=eta)
+    x0_idx = mdp["x0_idx"]
+    a_star = int(pi_vi[x0_idx])
+
+    print("=== Task 1: Value Iteration Results ===")
+    print(f"Tolerance eta          : {eta:.1e}")
+    print(f"Sweeps to convergence  : {len(v_x0_hist) - 1}")
+    print(f"Final v_K(x0={mdp['x0']:.0f})     : {v_vi[x0_idx]:.10f}")
+    print(f"Greedy action at x0    : a^({a_star}) (budget = {mdp['budgets'][a_star]:.0f})")
+    print(f"Portfolio vector a^({a_star}): {mdp['portfolios'][a_star].astype(int).tolist()}")
+
+    # Plot Figure 1
+    plt.figure(figsize=(6.4, 3.8))
+    sweeps = np.arange(len(v_x0_hist))
+    plt.plot(sweeps, v_x0_hist, color="#1f4e78", linewidth=1.8)
+    plt.axhline(v_vi[x0_idx], color="#c00000", linestyle="--", linewidth=1.0, label=f"Converged $v_K(x_0) = {v_vi[x0_idx]:.6f}$")
+    plt.xlabel("Sweep number $k$")
+    plt.ylabel(f"$v_k(x_0)$ at $x_0 = {mdp['x0']:.0f}$")
+    plt.title("Task 1: Value Iteration Convergence at Initial Wealth $x_0$")
+    plt.grid(True, alpha=0.3)
+    plt.legend(frameon=True)
+    plt.tight_layout()
+    plt.savefig("fig1_value_iteration.png", dpi=300)
+    print("Saved fig1_value_iteration.png")
